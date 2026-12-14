@@ -2,6 +2,7 @@
 
 #include "PCH.h"
 
+#include <array>
 #include <cstdint>
 
 namespace SmoothTerrain::Offsets {
@@ -131,6 +132,47 @@ using DecalCollectTriangles_t = std::uintptr_t(RE::BSTempEffectSimpleDecal* deca
  */
 constexpr REL::RelocationID K_DECAL_INITIALIZE(29251,
                                                30106);
+
+/**
+ * @brief Signature of the function K_DECAL_INITIALIZE points at
+ *
+ * Builds the decal's geometry against the given target and stores it in the decal's effect3D,
+ * returning whether any triangles survived. The engine's own Initialize vfunc is a three-line
+ * wrapper that passes the decal's stored target (all flavors verified).
+ */
+using DecalInitialize_t = bool(RE::BSTempEffectSimpleDecal* decal,
+                               RE::NiAVObject* target);
+
+/**
+ * @brief Releases the scratch memory a BSTempEffectSimpleDecal build leaves behind
+ *
+ * Frees the five work arrays (skipped while the scratch-released byte at +0x55 is set), the
+ * source-vertex remap table and the vertex dedup entries plus their array. The engine calls it
+ * once from the attach step right after the first build - which then sets +0x55 - and again
+ * from the destructor. SE's IDs for this class run one ahead of AE's here: 29246 is the
+ * destructor, 29247 this function. VR's address library has no row for it, hence the raw
+ * offset. All four flavors share the same first 31 bytes (see K_DECAL_RELEASE_SCRATCH_PROLOGUE).
+ * 1.5.97: 0x44D8D0. 1.6.1170: 0x4A9950. 1.7.99: 0x4B0DC0. VR 1.4.15: 0x45D490.
+ */
+constexpr REL::VariantID K_DECAL_RELEASE_SCRATCH(29247,
+                                                 30101,
+                                                 0x45D490);
+
+/**
+ * @brief Signature of the function K_DECAL_RELEASE_SCRATCH points at
+ */
+using DecalReleaseScratch_t = void(RE::BSTempEffectSimpleDecal* decal);
+
+/**
+ * @brief The first bytes of K_DECAL_RELEASE_SCRATCH, identical on all four flavors
+ *
+ * Prologue through `cmp byte ptr [rcx+55h], r14b` (the scratch-released test). SE and AE
+ * resolve a missing address-library ID silently to a neighboring function, so the target is
+ * checked against these bytes before it is ever called.
+ */
+constexpr std::array<std::uint8_t, 31> K_DECAL_RELEASE_SCRATCH_PROLOGUE {
+    0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x45, 0x33, 0xF6, 0x48, 0x89,
+    0x5C, 0x24, 0x30, 0x48, 0x8B, 0xF9, 0x48, 0x89, 0x74, 0x24, 0x40, 0x44, 0x38, 0x71, 0x55};
 
 /**
  * @brief Small helper that resolves an NiAVObject's geometry and tail jumps into

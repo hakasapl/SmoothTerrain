@@ -1,5 +1,6 @@
 #include "ConfigLoader.hpp"
 #include "DecalFix.hpp"
+#include "DecalReprojection.hpp"
 
 #include "TerrainFalloff.hpp"
 #include "TerrainSubdivision.hpp"
@@ -101,6 +102,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     TerrainSubdivision::install();
     TerrainFalloff::install();
     DecalFix::install();
+    DecalReprojection::install(); // needs DecalFix's hooks in place
 
     // The falloff's cell sink needs the game's event sources, which only exist once the data
     // handler is up; SKSE announces that moment with kDataLoaded

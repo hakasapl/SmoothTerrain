@@ -30,6 +30,7 @@ add_subdirectory("extern/CommonLibSSE-NG" commonlibsse)
 set(headers
     "include/ConfigLoader.hpp"
     "include/DecalFix.hpp"
+    "include/DecalReprojection.hpp"
     "include/HookUtil.hpp"
     "include/Offsets.hpp"
     "include/PCH.h"
@@ -40,6 +41,7 @@ set(headers
 set(sources
     "src/ConfigLoader.cpp"
     "src/DecalFix.cpp"
+    "src/DecalReprojection.cpp"
     "src/HookUtil.cpp"
     "src/main.cpp"
     "src/TerrainFalloff.cpp"

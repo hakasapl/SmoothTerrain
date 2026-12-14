@@ -40,7 +40,15 @@ public:
      */
     static void install();
 
+    /**
+     * @brief Whether both hooks went in, i.e. the engine's decal builder is safe to run on
+     * subdivided land quads
+     */
+    [[nodiscard]] static auto isInstalled() -> bool { return s_installed; }
+
 private:
+    static inline bool s_installed = false; /**< Set once by install() after both hooks are in */
+
     /**
      * @brief Call-site hook around the decal builder's triangle collection pass
      */

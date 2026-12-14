@@ -1,6 +1,7 @@
 #include "TerrainFalloff.hpp"
 
 #include "ConfigLoader.hpp"
+#include "DecalReprojection.hpp"
 #include "Offsets.hpp"
 #include "TerrainSubdivision.hpp"
 
@@ -443,6 +444,7 @@ void TerrainFalloff::revertEntry(Entry& entry)
         TerrainSubdivision::setMesh(*entry.shape, entry.vanilla);
         buryMesh(*entry.smoothed); // released on the worker; a pass can revert dozens at once
         entry.smoothed.reset();
+        DecalReprojection::onMeshSwapped(entry.shape.get());
     }
     entry.appliedLevel = 0;
     entry.appliedEdgeLevels = {};
@@ -485,6 +487,7 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
     entry.smoothed = *mesh;
     entry.appliedLevel = static_cast<std::uint8_t>(job.level);
     entry.appliedEdgeLevels = job.edgeLevels;
+    DecalReprojection::onMeshSwapped(entry.shape.get());
 }
 
 void TerrainFalloff::ensureWorkerLocked()
