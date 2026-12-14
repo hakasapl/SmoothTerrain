@@ -69,6 +69,7 @@ void DecalFix::install()
         return;
     }
 
+    s_installed = true;
     spdlog::info("Decal fix installed: {} collector call sites, {} index list call sites", patched, getterSites.size());
 }
 
