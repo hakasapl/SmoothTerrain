@@ -7,7 +7,7 @@ if(POLICY CMP0091)
 endif()
 
 set(PLUGIN_NAME "SmoothTerrain")
-set(PLUGIN_VERSION "0.6.1")
+set(PLUGIN_VERSION "1.0.0")
 project(${PLUGIN_NAME} VERSION ${PLUGIN_VERSION} LANGUAGES CXX)
 
 if(MSVC)
