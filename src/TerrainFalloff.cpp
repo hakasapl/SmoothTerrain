@@ -478,6 +478,15 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
         return;
     }
 
+    // At the same level only the border lines can differ, which spares most decals on the quad
+    std::optional<DecalReprojection::BorderSwap> borderSwap;
+    if (entry.smoothed.has_value() && entry.appliedLevel == job.level) {
+        borderSwap = DecalReprojection::BorderSwap {
+            .replaced = entry.smoothed->rendererData,
+            .unchanged
+            = TerrainSubdivision::unchangedArea(entry.quad, job.level, entry.appliedEdgeLevels, job.edgeLevels)};
+    }
+
     // The swap itself: a few field writes on the main thread, no allocation, no upload, no
     // release (the replaced set goes to the worker)
     TerrainSubdivision::setMesh(*entry.shape, *mesh);
@@ -487,7 +496,7 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
     entry.smoothed = *mesh;
     entry.appliedLevel = static_cast<std::uint8_t>(job.level);
     entry.appliedEdgeLevels = job.edgeLevels;
-    DecalReprojection::onMeshSwapped(entry.shape.get());
+    DecalReprojection::onMeshSwapped(entry.shape.get(), borderSwap);
 }
 
 void TerrainFalloff::ensureWorkerLocked()

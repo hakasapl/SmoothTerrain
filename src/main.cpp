@@ -23,8 +23,8 @@ using namespace std::literals;
 
 namespace {
 
-constexpr std::size_t TRAMPOLINE_SIZE = 128; /**< Each patched call site needs 14 bytes; at most five sites today
-                                                  (two builder plus three decal on AE, one builder site fewer on SE) */
+constexpr std::size_t TRAMPOLINE_SIZE = 128; /**< Each patched call site needs 14 bytes; at most six sites today
+                                                  (two builder plus four decal on AE, one builder site fewer on SE) */
 
 /**
  * @brief Sets up the global log file for the plugin using spdlog

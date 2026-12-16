@@ -1,12 +1,16 @@
 #pragma once
 
 #include "Offsets.hpp"
+#include "TerrainSubdivision.hpp"
 
 #include "PCH.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <unordered_set>
 
 namespace SmoothTerrain {
@@ -28,14 +32,24 @@ namespace SmoothTerrain {
  * closer, moving away) invalidates them again.
  *
  * So after each swap, the decals whose target is the swapped shape are queued and rebuilt on
- * the main thread under a per-frame time budget (one rebuild clips every triangle of the
- * quad, a few hundred microseconds to a few milliseconds, and a region pass can revert many
- * quads at once). A rebuild re-runs the engine's own build (K_DECAL_INITIALIZE) on the
+ * the main thread. A rebuild re-runs the engine's own build (K_DECAL_INITIALIZE) on the
  * existing decal against the shape's current mesh - through DecalFix's hooks, which is what
  * makes the builder safe on subdivided quads - and then moves the new buffers into the
  * geometry that is already attached and textured, the same three-field swap TerrainFalloff
  * does on land shapes. Materials, the decal node, culling registrations and fade handling all
  * keep pointing at the object they already know.
+ *
+ * Mods that leave footprints can put hundreds of decals on the ground, and one step across a
+ * quad border re-meshes many quads, so the work is bounded three ways:
+ *  - A rebuild only looks at the triangles under the decal (see DecalFix).
+ *  - About half of all swaps only re-match a quad's border to a neighbor that changed level.
+ *    Decals that fit the old mesh and lie away from that border fit the new one as well, and
+ *    are not queued.
+ *  - The queue is worked off under a time budget per frame: right after the swap, so a handful
+ *    of decals never shows the old shape on the new ground, and whatever is left in the
+ *    following frames. Placed decals go first. The frames are counted by a hook on the
+ *    engine's own per-frame decal pass, because SKSE runs its task queue until it is empty - a
+ *    task that queues its successor runs it in the same frame.
  *
  * The engine's build is written to run once per decal, which shapes the details:
  *  - It accumulates into its vertex/triangle counters and never resets them, so they are
@@ -52,7 +66,8 @@ namespace SmoothTerrain {
  *    overwrites, so a rebuild uses whatever the latest decal set - the same as the engine's
  *    own deferred builds, which also run after other decals were created.
  *
- * Threading: everything here runs on the main thread, as SKSE tasks. That is also where the
+ * Threading: everything here runs on the main thread, as SKSE tasks - except for FrameHook,
+ * which therefore never touches the queue and only starts such a task. That is also where the
  * engine changes the decal lists of non-skinned BGSDecalNodes: decals are added only by its
  * attach step, run from the decal manager's main-loop update or its flush in the cell's
  * ApplyAllDecals pass, and removed by the decal's own update. Only skinned nodes (actors) get
@@ -63,12 +78,21 @@ public:
     DecalReprojection() = delete;
 
     /**
-     * @brief Enables re-projection; call after DecalFix::install
+     * @brief A mesh swap that left the inside of the quad as it was
+     */
+    struct BorderSwap {
+        const void* replaced {}; /**< Renderer data of the old mesh; only compared */
+        TerrainSubdivision::Area unchanged; /**< Where the new mesh is identical to it (mesh-local) */
+    };
+
+    /**
+     * @brief Enables re-projection; call after DecalFix::install, requires SKSE::AllocTrampoline
      *
      * Stays off unless the falloff is running (nothing else swaps land meshes) and DecalFix's
      * hooks are in (without them the engine's builder runs off the end of the shared 17x17
      * land index list on a subdivided quad). Also refuses when K_DECAL_RELEASE_SCRATCH does
-     * not start with the expected bytes.
+     * not start with the expected bytes. Without a call site for the per-frame hook it works,
+     * but rebuilds everything that is queued at once.
      */
     static void install();
 
@@ -79,10 +103,22 @@ public:
      * is almost all of them - and schedules the rebuild work otherwise.
      *
      * @param shape The land quad shape that now renders a different mesh
+     * @param borderSwap Set when the new mesh differs from the old one at the quad's borders
+     *        only; nullopt when all of it changed
      */
-    static void onMeshSwapped(RE::BSTriShape* shape);
+    static void onMeshSwapped(RE::BSTriShape* shape,
+                              const std::optional<BorderSwap>& borderSwap = std::nullopt);
 
 private:
+    /**
+     * @brief Call-site hook around the engine's per-frame decal pass: starts a new time budget
+     * and gets leftover work going again
+     */
+    struct FrameHook {
+        static void thunk(RE::BGSDecalManager* manager);
+        static inline REL::Relocation<decltype(thunk)> s_func; /**< The unpatched update */
+    };
+
     constexpr static std::uint32_t K_STATE_ATTACHED = 7; /**< BSTempEffectSimpleDecal::state once the attach
                                                             step ran (a failed build also ends at 7, but
                                                             without the scratch-released byte) */
@@ -95,9 +131,9 @@ private:
     /**
      * @brief BSTempEffectSimpleDecal members past CommonLibSSE-NG's verified part of the layout
      *
-     * The header's members from 0x98 on do not match the engine (and VR moves everything from
-     * there by 0x18), so these are raw offsets, verified in IDA on 1.5.97, 1.6.1170, 1.7.99
-     * and VR 1.4.15.
+     * The header's members from 0x98 on do not match the engine (and VR moves them, see
+     * Offsets::decalLayoutShift), so these are raw offsets, verified in IDA on 1.5.97,
+     * 1.6.1170, 1.7.99 and VR 1.4.15.
      */
     struct Layout {
         std::size_t counts {}; /**< int vertex count (used as int16), then u32 triangle count */
@@ -113,7 +149,8 @@ private:
      */
     struct Pending {
         RE::NiPointer<RE::BSTempEffectSimpleDecal> decal; /**< Keeps the decal (and through it the shape) alive */
-        RE::BSTriShape* shape {}; /**< The decal's target when queued; only compared */
+        RE::BSTriShape* shape {}; /**< The decal's target when queued. The decal holds the reference, so this
+                                       may only be followed while it is still the decal's target */
     };
 
     /**
@@ -122,7 +159,7 @@ private:
     static void scheduleDrain();
 
     /**
-     * @brief Rebuilds queued decals until the frame budget is spent, then reschedules itself
+     * @brief Rebuilds queued decals until the frame budget is spent; FrameHook sees to the rest
      */
     static void drain();
 
@@ -167,11 +204,17 @@ private:
     static inline REL::Relocation<Offsets::DecalInitialize_t> s_initialize; /**< The engine's decal build */
     static inline REL::Relocation<Offsets::DecalReleaseScratch_t> s_releaseScratch; /**< Its scratch release */
 
+    static inline bool s_frameHooked = false; /**< Set once by install(); without it there is no time budget */
+    static inline std::atomic<std::uint32_t> s_frame {0}; /**< Frames seen by FrameHook */
+    static inline std::atomic_bool s_leftover {false}; /**< The last pass ran out of budget */
+    static inline std::atomic_bool s_drainQueued {false};
+
     // Main thread only: queued from TerrainFalloff's swaps, drained by SKSE tasks
+    static inline std::uint32_t s_budgetFrame = 0; /**< The frame s_spent belongs to */
+    static inline std::chrono::steady_clock::duration s_spent {}; /**< Time the rebuilds took in that frame */
     static inline std::deque<Pending> s_queue;
     static inline std::unordered_set<const RE::BSTempEffectSimpleDecal*> s_queued; /**< Dedup: a quad can swap
                                                                                        again before its decals ran */
-    static inline bool s_drainQueued = false;
     static inline bool s_warnedUnsettled = false; /**< Log the unexpected-state skip once */
 };
 

@@ -74,6 +74,40 @@ public:
     [[nodiscard]] static auto findIndexData(std::uint32_t vertexCount,
                                             std::uint32_t triangleCount) -> std::span<const std::uint16_t>;
 
+    /**
+     * @brief An axis-aligned area on the ground, in the mesh-local X/Y of a land quad
+     */
+    struct Area {
+        float minX {};
+        float maxX {};
+        float minY {};
+        float maxY {};
+
+        /**
+         * @brief Whether another area lies completely inside this one
+         */
+        [[nodiscard]] auto contains(const Area& other) const -> bool
+        {
+            return other.minX >= minX && other.maxX <= maxX && other.minY >= minY && other.maxY <= maxY;
+        }
+    };
+
+    /**
+     * @brief Copies out the part of a subdivided quad's index list that covers an area
+     *
+     * The mesh is a regular grid seen from above, so the triangles that can touch an area are
+     * the ones of the grid cells under it - found by arithmetic, not by looking at triangles.
+     * They keep the order they have in the full list, so a consumer that discards everything
+     * outside the area ends up with exactly what the full list would have given it.
+     *
+     * @param shape The quad's shape (only read)
+     * @param area Area to cover, may reach past the quad
+     * @return std::optional<std::vector<std::uint16_t>> 3 indices per triangle, empty when the
+     *         area misses the quad; nullopt when the shape is not a subdivided quad
+     */
+    [[nodiscard]] static auto indicesInArea(const RE::BSTriShape& shape,
+                                            const Area& area) -> std::optional<std::vector<std::uint16_t>>;
+
 private:
     //
     // Vanilla land mesh constants (verified against SkyrimSE.exe 1.6.1170 and 1.5.97, which
@@ -92,6 +126,7 @@ private:
     constexpr static std::size_t K_VERTEX_STRIDE = 40; /**< Byte stride of the engine's landscape vertex layout */
     constexpr static std::size_t K_BLEND_LAYERS = 6; /**< Texture blend weights stored per land vertex */
     constexpr static std::size_t K_INDEX_DATA_SIZE = 16; /**< Size of the engine's index buffer wrapper */
+    constexpr static std::size_t K_INDICES_PER_GRID_CELL = 6; /**< Two triangles per grid cell */
 
     //
     // Interpolation and attribute encoding constants
@@ -190,6 +225,24 @@ public:
 
         [[nodiscard]] auto operator==(const EdgeLevels&) const -> bool = default;
     };
+
+    /**
+     * @brief Where two meshes of one quad at the same level are identical
+     *
+     * Edge levels only ever move vertices that lie on the quad's border lines (see
+     * buildSmoothedMesh), so two builds that differ in nothing else have the same surface
+     * everywhere but in the outermost row of grid cells along each border that changed. The
+     * area is unbounded toward borders that did not.
+     *
+     * @param quad Quadrant index 0-3
+     * @param level The subdivision level both meshes were built at, 1-3
+     * @param before Edge levels of the one mesh
+     * @param after Edge levels of the other
+     */
+    [[nodiscard]] static auto unchangedArea(std::uint32_t quad,
+                                            int level,
+                                            const EdgeLevels& before,
+                                            const EdgeLevels& after) -> Area;
 
     /**
      * @brief One complete, installable set of land mesh buffers plus the shape fields that
@@ -485,6 +538,11 @@ private:
                            const LandVertex& c11,
                            float fracX,
                            float fracY) -> LandVertex;
+
+    /**
+     * @brief World units between two neighboring vertices of a subdivided quad
+     */
+    static auto gridStep(int level) -> float;
 
     /**
      * @brief Returns (creating on first use) the engine index buffer for a subdivision level

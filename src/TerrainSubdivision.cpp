@@ -110,6 +110,69 @@ auto TerrainSubdivision::findIndexData(std::uint32_t vertexCount,
     return {};
 }
 
+auto TerrainSubdivision::indicesInArea(const RE::BSTriShape& shape,
+                                       const Area& area) -> std::optional<std::vector<std::uint16_t>>
+{
+    const auto& triShapeData = shape.GetTrishapeRuntimeData();
+    const auto indices = findIndexData(triShapeData.vertexCount, triShapeData.triangleCount);
+    const auto* const rendererData = shape.GetGeometryRuntimeData().rendererData;
+    if (indices.empty() || rendererData == nullptr || rendererData->rawVertexData == nullptr) {
+        return std::nullopt;
+    }
+
+    // Which quadrant this is follows from its first (southwest) vertex. The opposite corner has
+    // to be one quad away from it; anything else is not the grid the list was made for
+    const std::span<const LandVertex> vertices {reinterpret_cast<const LandVertex*>(rendererData->rawVertexData),
+                                                triShapeData.vertexCount};
+    const LandVertex& southWest = vertices.front();
+    const LandVertex& northEast = vertices.back();
+    if (northEast.posX - southWest.posX != K_QUAD_SIZE || northEast.posY - southWest.posY != K_QUAD_SIZE) {
+        return std::nullopt;
+    }
+
+    const auto cells = static_cast<std::size_t>(
+        std::lround(std::sqrt(static_cast<float>(indices.size() / K_INDICES_PER_GRID_CELL)))); // per side
+    const float step = K_QUAD_SIZE / static_cast<float>(cells);
+    // First grid line at or before a position, kept on the grid for positions outside of it
+    const auto lineBefore = [&](float position, float base) -> std::size_t {
+        return static_cast<std::size_t>(
+            std::clamp(std::floor((position - base) / step), 0.0F, static_cast<float>(cells)));
+    };
+    // Rows and columns of cells, [first, end). An area past the quad's far side clamps to an
+    // empty range; one short of its near side keeps a row it does not need, which is harmless
+    const auto firstCol = lineBefore(area.minX, southWest.posX);
+    const auto endCol = std::min(lineBefore(area.maxX, southWest.posX) + 1, cells);
+    const auto firstRow = lineBefore(area.minY, southWest.posY);
+    const auto endRow = std::min(lineBefore(area.maxY, southWest.posY) + 1, cells);
+
+    std::vector<std::uint16_t> found;
+    if (firstCol >= endCol || firstRow >= endRow) {
+        return found;
+    }
+    const std::size_t rowLength = (endCol - firstCol) * K_INDICES_PER_GRID_CELL;
+    found.reserve(rowLength * (endRow - firstRow));
+    for (std::size_t row = firstRow; row < endRow; ++row) {
+        const auto run = indices.subspan(((row * cells) + firstCol) * K_INDICES_PER_GRID_CELL, rowLength);
+        found.insert(found.end(), run.begin(), run.end());
+    }
+    return found;
+}
+
+auto TerrainSubdivision::unchangedArea(std::uint32_t quad,
+                                       int level,
+                                       const EdgeLevels& before,
+                                       const EdgeLevels& after) -> Area
+{
+    const float step = gridStep(level);
+    const float west = (static_cast<float>(quad & 1U) * K_QUAD_SIZE) - K_QUAD_SIZE;
+    const float south = (static_cast<float>(quad >> 1U) * K_QUAD_SIZE) - K_QUAD_SIZE;
+    constexpr float UNBOUNDED = std::numeric_limits<float>::infinity();
+    return Area {.minX = before.west == after.west ? -UNBOUNDED : west + step,
+                 .maxX = before.east == after.east ? UNBOUNDED : west + K_QUAD_SIZE - step,
+                 .minY = before.south == after.south ? -UNBOUNDED : south + step,
+                 .maxY = before.north == after.north ? UNBOUNDED : south + K_QUAD_SIZE - step};
+}
+
 auto TerrainSubdivision::BuildQuadHook::thunk(RE::TESObjectLAND::LoadedLandData* data,
                                               std::uint32_t quad) -> RE::BSTriShape*
 {
@@ -194,7 +257,7 @@ auto TerrainSubdivision::buildSmoothedMesh(const QuadSnapshot& snapshot,
     const float baseY = (static_cast<float>(quadY) * K_QUAD_SIZE) - K_QUAD_SIZE;
     const auto gridBaseX = static_cast<int>(quadX * (K_COARSE_DIM - 1));
     const auto gridBaseY = static_cast<int>(quadY * (K_COARSE_DIM - 1));
-    const float step = K_COARSE_STEP / static_cast<float>(sub);
+    const float step = gridStep(level);
 
     const float maxRise = ConfigLoader::getMaxRise();
 
@@ -640,6 +703,11 @@ auto TerrainSubdivision::lerpVertex(const LandVertex& c00,
     return out;
 }
 
+auto TerrainSubdivision::gridStep(int level) -> float
+{
+    return K_COARSE_STEP / static_cast<float>(1U << static_cast<unsigned>(level));
+}
+
 auto TerrainSubdivision::getIndexBuffer(int level) -> IndexBufferData*
 {
     const std::lock_guard<std::mutex> lock(s_indexBufferMutex);
@@ -684,8 +752,7 @@ auto TerrainSubdivision::buildIndices(int level) -> std::vector<std::uint16_t>
     const auto sub = static_cast<std::uint32_t>(1U << static_cast<unsigned>(level));
     const std::uint32_t dim = ((K_COARSE_DIM - 1) * sub) + 1;
     std::vector<std::uint16_t> indices;
-    constexpr std::size_t INDICES_PER_GRID_CELL = 6; /**< two triangles per grid cell */
-    indices.reserve(static_cast<std::size_t>(dim - 1) * (dim - 1) * INDICES_PER_GRID_CELL);
+    indices.reserve(static_cast<std::size_t>(dim - 1) * (dim - 1) * K_INDICES_PER_GRID_CELL);
     for (std::uint32_t row = 0; row < dim - 1; ++row) {
         for (std::uint32_t col = 0; col < dim - 1; ++col) {
             const auto lowerLeft = static_cast<std::uint16_t>((row * dim) + col);

@@ -1,6 +1,7 @@
 #include "DecalReprojection.hpp"
 
 #include "DecalFix.hpp"
+#include "HookUtil.hpp"
 #include "Offsets.hpp"
 #include "TerrainFalloff.hpp"
 #include "TerrainSubdivision.hpp"
@@ -9,21 +10,24 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 using namespace SmoothTerrain;
 
 namespace {
 
 /**
- * @brief Main-thread time one drain pass may spend before handing the rest to the next frame
+ * @brief Main-thread time the rebuilds may take per frame before the rest waits for the next one
  *
- * A rebuild clips every triangle of the quad (8k at level 2, 32k at level 3), so a pass
- * fits a handful of decals; at least one always runs, so the queue cannot stall.
+ * At least one runs in every frame, so the queue cannot stall.
  */
 constexpr std::chrono::microseconds K_FRAME_BUDGET {1000};
 
@@ -46,10 +50,22 @@ void DecalReprojection::install()
         return;
     }
 
-    // VR's BSTempEffectSimpleDecal carries 0x18 more bytes ahead of these members (its frustum
-    // planes block is larger); everything before 0x98 matches on all flavors
-    constexpr std::size_t VR_SHIFT = 0x18;
-    const std::size_t shift = REL::Module::IsVR() ? VR_SHIFT : 0;
+    // The time budget needs something that really happens once per frame, see the class comment
+    const std::uintptr_t update = Offsets::K_DECAL_MANAGER_UPDATE.address();
+    FrameHook::s_func = update;
+    // Overshooting the function is harmless: the update has no other caller in the executable
+    constexpr std::size_t ON_IDLE_WINDOW = 0x1000; /**< 0x4A5 on 1.5.97, 0x84F on 1.6.1170, 0x861 on 1.7.99,
+                                                        0x54D on VR */
+    const auto sites
+        = HookUtil::redirectBranches(Offsets::K_MAIN_ON_IDLE.address(), ON_IDLE_WINDOW, update, FrameHook::thunk);
+    s_frameHooked = !sites.empty();
+    if (!s_frameHooked) {
+        spdlog::warn("No decal manager update call site found in the main loop ({:#x}); re-projecting many "
+                     "decals at once can cause a stutter",
+                     Offsets::K_MAIN_ON_IDLE.address());
+    }
+
+    const std::size_t shift = Offsets::decalLayoutShift();
     s_layout = Layout {.counts = 0xF8 + shift, .firstBuffer = 0x100 + shift, .dedupSize = 0x168 + shift,
                        .target = 0x178 + shift};
 
@@ -59,7 +75,18 @@ void DecalReprojection::install()
     spdlog::info("Decal re-projection installed");
 }
 
-void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape)
+void DecalReprojection::FrameHook::thunk(RE::BGSDecalManager* manager)
+{
+    s_func(manager);
+    // SKSE runs its tasks later in this same frame
+    s_frame.fetch_add(1, std::memory_order_relaxed);
+    if (s_leftover.load(std::memory_order_relaxed)) {
+        scheduleDrain();
+    }
+}
+
+void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape,
+                                      const std::optional<BorderSwap>& borderSwap)
 {
     if (!s_enabled || shape == nullptr || shape->parent == nullptr) {
         return;
@@ -68,7 +95,8 @@ void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape)
     // The engine keeps every decal built on a shape in a BGSDecalNode next to it (a child of
     // the shape's own parent - found or created by the attach step); skinned nodes hold
     // decals on actors, never on land
-    bool added = false;
+    std::size_t queued = 0;
+    std::size_t kept = 0;
     for (const auto& child : shape->parent->GetChildren()) {
         auto* const node = netimmerse_cast<RE::BGSDecalNode*>(child.get());
         if (node == nullptr || node->GetRuntimeData().isSkinned) {
@@ -76,58 +104,84 @@ void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape)
         }
         for (const auto& effect : node->GetRuntimeData().decals) {
             auto* const decal = netimmerse_cast<RE::BSTempEffectSimpleDecal*>(effect.get());
-            if (decal == nullptr || targetOf(*decal) != shape || !s_queued.insert(decal).second) {
+            if (decal == nullptr || targetOf(*decal) != shape) {
                 continue;
             }
-            s_queue.push_back(Pending {.decal = RE::NiPointer<RE::BSTempEffectSimpleDecal>(decal), .shape = shape});
-            added = true;
+            // Nothing to do when the decal fits the old mesh and the ground under it did not
+            // move. One that is still queued, or was built on an even older mesh, does not fit
+            if (borderSwap.has_value() && DecalFix::fittedMeshOf(*decal) == borderSwap->replaced) {
+                const auto footprint = DecalFix::footprintOf(*decal);
+                if (footprint.has_value() && borderSwap->unchanged.contains(*footprint)) {
+                    DecalFix::setFittedMesh(*decal, shape->GetGeometryRuntimeData().rendererData);
+                    ++kept;
+                    continue;
+                }
+            }
+            if (!s_queued.insert(decal).second) {
+                continue;
+            }
+            Pending pending {.decal = RE::NiPointer<RE::BSTempEffectSimpleDecal>(decal), .shape = shape};
+            if (decal->permanent) {
+                s_queue.push_front(std::move(pending)); // placed in the CK, not one of many footprints
+            } else {
+                s_queue.push_back(std::move(pending));
+            }
+            ++queued;
         }
     }
-    if (added) {
+    if (queued > 0 || kept > 0) {
+        spdlog::debug("Land mesh swapped under decals: {} to re-project, {} unaffected", queued, kept);
+    }
+    if (queued > 0) {
         scheduleDrain();
     }
 }
 
 void DecalReprojection::scheduleDrain()
 {
-    if (s_drainQueued) {
-        return;
+    if (!s_drainQueued.exchange(true, std::memory_order_acq_rel)) {
+        SKSE::GetTaskInterface()->AddTask([]() { drain(); });
     }
-    s_drainQueued = true;
-    SKSE::GetTaskInterface()->AddTask([]() { drain(); });
 }
 
 void DecalReprojection::drain()
 {
-    s_drainQueued = false;
+    s_drainQueued.store(false, std::memory_order_release);
 
-    const auto start = std::chrono::steady_clock::now();
+    // Every pass in a frame draws on the same budget; there can be several, one per mesh swap
+    const auto frame = s_frame.load(std::memory_order_relaxed);
+    if (s_budgetFrame != frame) {
+        s_budgetFrame = frame;
+        s_spent = {};
+    }
+
     std::size_t rebuilt = 0;
-    while (!s_queue.empty()) {
+    while (!s_queue.empty() && (!s_frameHooked || s_spent < K_FRAME_BUDGET)) {
+        const auto start = std::chrono::steady_clock::now();
         const Pending pending = std::move(s_queue.front());
         s_queue.pop_front();
         s_queued.erase(pending.decal.get());
 
         // Anything that changed since the swap (cell unloaded, decal faded out) is simply
         // dropped: a detached decal is never drawn again, and a still-pending one builds
-        // against the current mesh on its own
+        // against the current mesh on its own. The target comes first: many frames can have
+        // passed, and only the decal's own reference keeps the shape alive
         auto& decal = *pending.decal;
-        const bool inScene = pending.shape->parent != nullptr && decal.effect3D != nullptr
-                          && decal.effect3D->parent != nullptr;
-        if (inScene && targetOf(decal) == pending.shape && isSettled(decal) && rebuild(decal, *pending.shape)) {
-            ++rebuilt;
+        const bool inScene = targetOf(decal) == pending.shape && pending.shape->parent != nullptr
+                          && decal.effect3D != nullptr && decal.effect3D->parent != nullptr;
+        if (inScene && isSettled(decal)) {
+            if (rebuild(decal, *pending.shape)) {
+                ++rebuilt;
+            } else {
+                DecalFix::setFittedMesh(decal, nullptr); // still has its old geometry
+            }
         }
-
-        if (std::chrono::steady_clock::now() - start >= K_FRAME_BUDGET) {
-            break;
-        }
+        s_spent += std::chrono::steady_clock::now() - start;
     }
+    s_leftover.store(!s_queue.empty(), std::memory_order_relaxed);
 
     if (rebuilt > 0) {
         spdlog::debug("Re-projected {} decals onto re-meshed terrain ({} still queued)", rebuilt, s_queue.size());
-    }
-    if (!s_queue.empty()) {
-        scheduleDrain();
     }
 }
 

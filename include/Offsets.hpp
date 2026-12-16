@@ -3,6 +3,7 @@
 #include "PCH.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace SmoothTerrain::Offsets {
@@ -173,6 +174,54 @@ using DecalReleaseScratch_t = void(RE::BSTempEffectSimpleDecal* decal);
 constexpr std::array<std::uint8_t, 31> K_DECAL_RELEASE_SCRATCH_PROLOGUE {
     0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x45, 0x33, 0xF6, 0x48, 0x89,
     0x5C, 0x24, 0x30, 0x48, 0x8B, 0xF9, 0x48, 0x89, 0x74, 0x24, 0x40, 0x44, 0x38, 0x71, 0x55};
+
+/**
+ * @brief How far BSTempEffectSimpleDecal's members from 0x68 on sit further back on this runtime
+ *
+ * VR has 0x18 more bytes somewhere between the state block (0x50 to 0x57, the same on all
+ * flavors) and the decal's position, which moves everything from there on.
+ */
+[[nodiscard]] inline auto decalLayoutShift() -> std::size_t
+{
+    constexpr std::size_t VR_SHIFT = 0x18;
+    return REL::Module::IsVR() ? VR_SHIFT : 0;
+}
+
+/**
+ * @brief Offset of the decal's position in its target's model space (NiPoint3) on SE and AE, see
+ * decalLayoutShift
+ */
+constexpr std::size_t K_DECAL_POSITION = 0x80;
+
+/**
+ * @brief Offset of the decal's six clip planes (NiPlane each) on SE and AE, see decalLayoutShift
+ *
+ * Opposing pairs in the target's model space: width, height, depth. K_DECAL_INITIALIZE writes
+ * them before it collects triangles, and a point lies inside the decal's box when
+ * normal.Dot(point) - constant >= 0 holds for all six.
+ */
+constexpr std::size_t K_DECAL_PLANES = 0x98;
+
+/**
+ * @brief void BGSDecalManager::Update(BGSDecalManager* this)
+ *
+ * The engine's own per-frame decal pass: builds and attaches the decals waiting for it. Runs
+ * on the main thread, exactly once per frame, from K_MAIN_ON_IDLE - its only caller. VR's
+ * address library has no row for it, hence the raw offset.
+ * 1.5.97: 0x1AD900. 1.6.1170: 0x1F9EE0. 1.7.99: 0x1FF5E0. VR 1.4.15: 0x1BD690.
+ */
+constexpr REL::VariantID K_DECAL_MANAGER_UPDATE(15033,
+                                                15207,
+                                                0x1BD690);
+
+/**
+ * @brief Main::OnIdle, the body of the main loop: one call per frame
+ *
+ * Returns early (skipping the decal pass) only while Alt+Tab is held.
+ * 1.5.97: 0x5B2FF0. 1.6.1170: 0x645EA0. 1.7.99: 0x658610. VR 1.4.15: 0x5BAB10.
+ */
+constexpr REL::RelocationID K_MAIN_ON_IDLE(35565,
+                                           36564);
 
 /**
  * @brief Small helper that resolves an NiAVObject's geometry and tail jumps into
