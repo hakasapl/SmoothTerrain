@@ -1,68 +1,83 @@
 #pragma once
 
+#include "TerrainSubdivision.hpp"
+
 #include "PCH.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
 
 namespace SmoothTerrain {
 
 /**
- * @brief Keeps the engine's decal projection working on subdivided landscape
+ * @brief Makes the engine's decal builder work on subdivided land quads
  *
- * Decals that clip themselves to the surface they land on (blood, scorch marks, and the
- * footprints mods build on the same system) are BSTempEffectSimpleDecal: on creation the
- * engine walks the triangles of the geometry under the decal and clips them against the
- * decal's box. Those triangles normally come from the shape's own CPU side index data, which
- * landscape shapes do not have - every land quad shares one static 17x17 index list instead,
- * so the collector special cases the landscape material and fetches that engine global.
- *
- * The loop bound, however, still comes from the shape's own triangleCount. On a subdivided
- * quad that is 4^level times the 512 triangles the shared list describes, so the collector
- * runs off the end of it: the decal is projected onto whatever memory follows (misplaced,
- * stretched or invisible decals) and the vertex fetch behind those junk indices eventually
- * leaves the vertex buffer and crashes the game.
- *
- * This class hands the collector the matching index list instead. One call-site hook on the
- * collector records the subdivided list belonging to the shape being decaled, a second one on
- * the engine's land-index-list getter returns it in place of the 17x17 list. Both are
- * call-site patches, so other plugins can still detour either function, and anything that is
- * not one of our subdivided quads keeps using the engine's own list.
+ * The builder reads landscape triangles from the engine's shared 17x17 index list but loops
+ * over the shape's own triangleCount, so on a subdivided quad it runs off the end of the list
+ * (broken decals, eventually a crash). The hooks hand it the subdivided list instead, cut
+ * down to the grid cells under the decal's box so a footprint costs what it does in vanilla.
  */
 class DecalFix {
 public:
     DecalFix() = delete;
 
     /**
-     * @brief Installs the decal hooks; requires SKSE::AllocTrampoline beforehand
-     *
-     * Does nothing when subdivision is disabled or the runtime is unsupported - the vanilla
-     * land mesh matches the engine's index list and needs no fix.
+     * @brief Installs the decal hooks; requires SKSE::AllocTrampoline. No-op when subdivision is off.
      */
     static void install();
 
     /**
-     * @brief Whether both hooks went in, i.e. the engine's decal builder is safe to run on
-     * subdivided land quads
+     * @brief Whether both hooks are in, i.e. the decal builder is safe on subdivided quads
      */
     [[nodiscard]] static auto isInstalled() -> bool { return s_installed; }
 
-private:
-    static inline bool s_installed = false; /**< Set once by install() after both hooks are in */
+    /**
+     * @brief The ground area a decal's box covers, in its target's model space
+     *
+     * Derived from the clip planes, so only valid once the engine's build has set them.
+     *
+     * @return std::optional<TerrainSubdivision::Area> Slightly padded area; nullopt when the
+     *         planes do not describe a box
+     */
+    [[nodiscard]] static auto
+    footprintOf(const RE::BSTempEffectSimpleDecal& decal) -> std::optional<TerrainSubdivision::Area>;
 
     /**
-     * @brief Call-site hook around the decal builder's triangle collection pass
+     * @brief Renderer data of the subdivided mesh a decal was last built on (compare only)
+     *
+     * Decals build up to a frame before they attach, so this can differ from the shape's
+     * current mesh. nullptr when not built on a subdivided quad.
+     */
+    [[nodiscard]] static auto fittedMeshOf(const RE::BSTempEffectSimpleDecal& decal) -> const void*;
+
+    /**
+     * @brief Overrides fittedMeshOf for a decal; nullptr forgets it
+     */
+    static void setFittedMesh(const RE::BSTempEffectSimpleDecal& decal,
+                              const void* mesh);
+
+private:
+    constexpr static std::size_t K_MAX_FITTED_MESHES = 4096; /**< Cleared past this; stale entries pile up */
+
+    static inline bool s_installed = false;
+    static inline std::mutex s_fittedMutex;
+    static inline std::unordered_map<const RE::BSTempEffectSimpleDecal*, const void*>
+        s_fittedMeshes; /**< Keyed by address, no references; a reused address rebuilds its entry first */
+
+    /**
+     * @brief Call-site hook around the decal builder's triangle collection
      */
     struct CollectHook {
         static auto thunk(RE::BSTempEffectSimpleDecal* decal,
                           RE::BSTriShape* shape) -> std::uintptr_t;
-        static inline REL::Relocation<decltype(thunk)> s_func; /**< The unpatched collector */
+        static inline REL::Relocation<decltype(thunk)> s_func;
 
         /**
-         * @brief Index list of the land shape currently being decaled on this thread
-         *
-         * Only set while the collector runs, and only for shapes this plugin subdivided;
-         * nullptr means "not ours", which leaves the engine's own list in charge. Decals are
-         * built on more than one thread, hence thread local.
+         * @brief Index list for the shape being decaled on this thread while the collector
+         * runs; nullptr leaves the engine's list in charge
          */
         static inline thread_local const std::uint16_t* s_indices = nullptr;
     };
@@ -72,15 +87,11 @@ private:
      */
     struct IndexListHook {
         static auto thunk() -> const std::uint16_t*;
-        static inline REL::Relocation<decltype(thunk)> s_func; /**< The unpatched getter */
+        static inline REL::Relocation<decltype(thunk)> s_func;
     };
 
     /**
-     * @brief Looks up the index list that describes a shape's triangles
-     *
-     * @param shape The shape a decal is being projected onto
-     * @return const std::uint16_t* The subdivided list for that shape, or nullptr for
-     *         anything this plugin did not build (including vanilla 17x17 land quads)
+     * @brief The subdivided index list for a shape, or nullptr if this plugin did not build it
      */
     static auto landIndicesFor(RE::BSTriShape* shape) -> const std::uint16_t*;
 };

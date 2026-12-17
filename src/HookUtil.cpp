@@ -16,9 +16,8 @@ auto HookUtil::findDirectBranches(std::uintptr_t fnStart,
 {
     constexpr std::uint8_t CALL_REL32_OPCODE = 0xE8;
     constexpr std::uint8_t JMP_REL32_OPCODE = 0xE9;
-    constexpr std::size_t BRANCH_SIZE = 1 + sizeof(std::int32_t); /**< opcode byte plus rel32 displacement */
+    constexpr std::size_t BRANCH_SIZE = 1 + sizeof(std::int32_t); /**< Opcode byte plus rel32 */
 
-    // Viewing the scan window as a span keeps the byte reads below free of raw pointer arithmetic
     const std::span<const std::uint8_t> code {reinterpret_cast<const std::uint8_t*>(fnStart), window};
 
     std::vector<DirectBranch> branches;
