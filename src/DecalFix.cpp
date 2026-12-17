@@ -23,13 +23,10 @@ using namespace SmoothTerrain;
 namespace {
 
 /**
- * @brief A throwaway copy of a shape that can state a different triangle count
+ * @brief A raw byte copy of a shape whose triangle count can be changed for the collector
  *
- * The collector takes its loop bound from the shape, and the real one must keep its count: the
- * renderer draws with it. Only ever passed to the collector, which reads plain members of it
- * (type, buffers, vertex layout, material, triangle count) and passes it to nothing else -
- * verified on 1.5.97, 1.6.1170, 1.7.99 and VR 1.4.15. A raw copy, neither constructed nor
- * destroyed, so no reference count is involved.
+ * The collector only reads plain members of it (verified on 1.5.97, 1.6.1170, 1.7.99 and
+ * VR 1.4.15). Never constructed or destroyed, so no refcounts are touched.
  */
 class StandInShape {
 public:
@@ -51,8 +48,6 @@ private:
 
 void DecalFix::install()
 {
-    // Nothing is subdivided in these cases, so every land quad still matches the engine's
-    // shared index list (TerrainSubdivision::install already logged why)
     if (!Offsets::isRuntimeSupported() || ConfigLoader::getSubdivisions() <= 0) {
         return;
     }
@@ -60,10 +55,8 @@ void DecalFix::install()
     const std::uintptr_t collector = Offsets::K_DECAL_COLLECT_TRIANGLES.address();
     CollectHook::s_func = collector;
 
-    // Two entry points reach the collector: the decal's own Initialize, and a helper that
-    // resolves the target's geometry first and tail jumps into it. Scan windows generously
-    // cover each of them on all three flavors (0xDC9 / 0x2D on 1.6.1170, 0x9E6 / 0x2D on
-    // 1.5.97, 0xA05 / 0x2D on VR).
+    // Both entry points into the collector (bodies 0xDC9 / 0x2D on 1.6.1170, 0x9E6 / 0x2D on
+    // 1.5.97, 0xA05 / 0x2D on VR)
     struct CallerSpec {
         REL::RelocationID id;
         std::size_t window {};
@@ -89,11 +82,9 @@ void DecalFix::install()
         return;
     }
 
-    // Second half of the fix: the getter the collector uses for landscape triangles
     const std::uintptr_t getter = Offsets::K_GET_LAND_INDEX_LIST.address();
     IndexListHook::s_func = getter;
-    // Overshooting the collector's body is safe here: the getter has exactly one caller in the
-    // whole executable on both flavors, so no branch outside it can match.
+    // The getter has a single caller, so overshooting the collector's body is safe
     constexpr std::size_t COLLECTOR_WINDOW = 0x800; /**< 0x436 on 1.6.1170, 0x69A on 1.5.97 */
     const auto getterSites = HookUtil::redirectBranches(collector, COLLECTOR_WINDOW, getter, IndexListHook::thunk);
     if (getterSites.empty()) {
@@ -110,8 +101,7 @@ void DecalFix::install()
 auto DecalFix::CollectHook::thunk(RE::BSTempEffectSimpleDecal* decal,
                                   RE::BSTriShape* shape) -> std::uintptr_t
 {
-    // Publish the list for the nested IndexListHook::thunk call and put back whatever was
-    // there before, so a collection pass never leaks its list into an unrelated one
+    // Restore the previous list afterwards so nested passes never leak into each other
     const auto* const previous = s_indices;
     s_indices = landIndicesFor(shape);
     if (s_indices == nullptr) {
@@ -121,8 +111,7 @@ auto DecalFix::CollectHook::thunk(RE::BSTempEffectSimpleDecal* decal,
         return result;
     }
 
-    // One of our quads: hand over only the triangles the decal can reach, see the class comment.
-    // Everything is read from the one copy, so the list and the count always belong together
+    // Our quad: pass only the triangles under the decal, with a stand-in stating their count
     StandInShape standIn(*shape);
     setFittedMesh(*decal, standIn.get()->GetGeometryRuntimeData().rendererData);
     const auto footprint = footprintOf(*decal);
@@ -142,7 +131,6 @@ auto DecalFix::CollectHook::thunk(RE::BSTempEffectSimpleDecal* decal,
 
 auto DecalFix::IndexListHook::thunk() -> const std::uint16_t*
 {
-    // Outside a collection pass on one of our quads this is the engine's own getter
     const auto* const indices = CollectHook::s_indices;
     return indices != nullptr ? indices : s_func();
 }
@@ -150,20 +138,19 @@ auto DecalFix::IndexListHook::thunk() -> const std::uint16_t*
 auto DecalFix::footprintOf(const RE::BSTempEffectSimpleDecal& decal) -> std::optional<TerrainSubdivision::Area>
 {
     constexpr float OPPOSITE_TOLERANCE = 1.0e-4F; /**< Per component, on unit normals */
-    constexpr float MIN_DETERMINANT = 0.5F; /**< 1 for three perpendicular unit normals */
-    constexpr float MARGIN = 1.0F; /**< World units added on every side; far above the rounding errors */
+    constexpr float MIN_DETERMINANT = 0.5F; /**< 1 for perpendicular unit normals */
+    constexpr float MARGIN = 1.0F; /**< World units of padding per side */
 
     /**
      * @brief The slab between two opposing planes
      */
     struct Slab {
         RE::NiPoint3 normal;
-        float low {}; /**< Nearest the slab reaches along its normal, from the decal's position */
-        float high {}; /**< Farthest it reaches */
+        float low {}; /**< Near extent along the normal, relative to the decal's position */
+        float high {}; /**< Far extent */
     };
 
-    // Measured from the decal's position: that keeps the numbers as small as the box itself, where
-    // the plane constants grow with its distance from the model's origin
+    // Relative to the decal's position to keep the numbers small
     const auto base = reinterpret_cast<std::uintptr_t>(&decal) + Offsets::decalLayoutShift();
     const auto& origin = *reinterpret_cast<const RE::NiPoint3*>(base + Offsets::K_DECAL_POSITION);
     const auto* const planes = reinterpret_cast<const RE::NiPlane*>(base + Offsets::K_DECAL_PLANES);
@@ -181,9 +168,7 @@ auto DecalFix::footprintOf(const RE::BSTempEffectSimpleDecal& decal) -> std::opt
                                .high = upper.normal.Dot(origin) - upper.constant};
     }
 
-    // A point with the distances (d0, d1, d2) along the three normals is d0 * across[0] +
-    // d1 * across[1] + d2 * across[2] away from the position; for perpendicular normals these
-    // are the normals themselves
+    // Offset of a point at distances (d0, d1, d2) along the normals = sum of d_i * cross[i] / det
     const std::array<RE::NiPoint3, 3> cross {slabs[1].normal.Cross(slabs[2].normal),
                                              slabs[2].normal.Cross(slabs[0].normal),
                                              slabs[0].normal.Cross(slabs[1].normal)};
@@ -235,15 +220,12 @@ void DecalFix::setFittedMesh(const RE::BSTempEffectSimpleDecal& decal,
 
 auto DecalFix::landIndicesFor(RE::BSTriShape* shape) -> const std::uint16_t*
 {
-    // The collector ignores everything but plain tri shapes, so anything else can keep the
-    // engine's list - it is never read
+    // The collector skips anything but plain tri shapes
     if (shape == nullptr || shape->GetType() != RE::BSGeometry::Type::kTriShape) {
         return nullptr;
     }
 
-    // A shape is recognized by its subdivided vertex / triangle counts rather than by
-    // remembering the pointers we handed out: shapes are destroyed and their memory reused
-    // all the time, and the counts identify the triangulation exactly.
+    // Identified by counts, not pointers: shape memory is reused constantly
     const auto& triShapeData = shape->GetTrishapeRuntimeData();
     const auto indices = TerrainSubdivision::findIndexData(triShapeData.vertexCount, triShapeData.triangleCount);
     return indices.empty() ? nullptr : indices.data();

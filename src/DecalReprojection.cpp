@@ -25,9 +25,7 @@ using namespace SmoothTerrain;
 namespace {
 
 /**
- * @brief Main-thread time the rebuilds may take per frame before the rest waits for the next one
- *
- * At least one runs in every frame, so the queue cannot stall.
+ * @brief Main-thread rebuild time per frame; at least one rebuild always runs
  */
 constexpr std::chrono::microseconds K_FRAME_BUDGET {1000};
 
@@ -35,8 +33,6 @@ constexpr std::chrono::microseconds K_FRAME_BUDGET {1000};
 
 void DecalReprojection::install()
 {
-    // Only the falloff swaps land meshes, and the engine's decal builder is only safe on a
-    // subdivided quad with DecalFix's index list in place (both already logged why not)
     if (!TerrainFalloff::isEnabled() || !DecalFix::isInstalled()) {
         return;
     }
@@ -50,10 +46,10 @@ void DecalReprojection::install()
         return;
     }
 
-    // The time budget needs something that really happens once per frame, see the class comment
+    // SKSE runs its task queue until empty, so frames are counted by hooking the decal update
     const std::uintptr_t update = Offsets::K_DECAL_MANAGER_UPDATE.address();
     FrameHook::s_func = update;
-    // Overshooting the function is harmless: the update has no other caller in the executable
+    // The update has no other caller, so overshooting is harmless
     constexpr std::size_t ON_IDLE_WINDOW = 0x1000; /**< 0x4A5 on 1.5.97, 0x84F on 1.6.1170, 0x861 on 1.7.99,
                                                         0x54D on VR */
     const auto sites
@@ -78,7 +74,6 @@ void DecalReprojection::install()
 void DecalReprojection::FrameHook::thunk(RE::BGSDecalManager* manager)
 {
     s_func(manager);
-    // SKSE runs its tasks later in this same frame
     s_frame.fetch_add(1, std::memory_order_relaxed);
     if (s_leftover.load(std::memory_order_relaxed)) {
         scheduleDrain();
@@ -92,9 +87,7 @@ void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape,
         return;
     }
 
-    // The engine keeps every decal built on a shape in a BGSDecalNode next to it (a child of
-    // the shape's own parent - found or created by the attach step); skinned nodes hold
-    // decals on actors, never on land
+    // Decals built on a shape live in BGSDecalNode siblings; skinned ones belong to actors
     std::size_t queued = 0;
     std::size_t kept = 0;
     for (const auto& child : shape->parent->GetChildren()) {
@@ -107,8 +100,7 @@ void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape,
             if (decal == nullptr || targetOf(*decal) != shape) {
                 continue;
             }
-            // Nothing to do when the decal fits the old mesh and the ground under it did not
-            // move. One that is still queued, or was built on an even older mesh, does not fit
+            // Fitted the old mesh and lies where it did not change: still fits
             if (borderSwap.has_value() && DecalFix::fittedMeshOf(*decal) == borderSwap->replaced) {
                 const auto footprint = DecalFix::footprintOf(*decal);
                 if (footprint.has_value() && borderSwap->unchanged.contains(*footprint)) {
@@ -122,7 +114,7 @@ void DecalReprojection::onMeshSwapped(RE::BSTriShape* shape,
             }
             Pending pending {.decal = RE::NiPointer<RE::BSTempEffectSimpleDecal>(decal), .shape = shape};
             if (decal->permanent) {
-                s_queue.push_front(std::move(pending)); // placed in the CK, not one of many footprints
+                s_queue.push_front(std::move(pending)); // CK-placed decals first
             } else {
                 s_queue.push_back(std::move(pending));
             }
@@ -148,7 +140,7 @@ void DecalReprojection::drain()
 {
     s_drainQueued.store(false, std::memory_order_release);
 
-    // Every pass in a frame draws on the same budget; there can be several, one per mesh swap
+    // All drains within a frame share one budget
     const auto frame = s_frame.load(std::memory_order_relaxed);
     if (s_budgetFrame != frame) {
         s_budgetFrame = frame;
@@ -162,10 +154,8 @@ void DecalReprojection::drain()
         s_queue.pop_front();
         s_queued.erase(pending.decal.get());
 
-        // Anything that changed since the swap (cell unloaded, decal faded out) is simply
-        // dropped: a detached decal is never drawn again, and a still-pending one builds
-        // against the current mesh on its own. The target comes first: many frames can have
-        // passed, and only the decal's own reference keeps the shape alive
+        // Drop decals whose target, cell or attachment changed since queuing. Check the target
+        // first: only the decal's reference keeps the shape alive
         auto& decal = *pending.decal;
         const bool inScene = targetOf(decal) == pending.shape && pending.shape->parent != nullptr
                           && decal.effect3D != nullptr && decal.effect3D->parent != nullptr;
@@ -188,16 +178,14 @@ void DecalReprojection::drain()
 auto DecalReprojection::rebuild(RE::BSTempEffectSimpleDecal& decal,
                                 RE::BSTriShape& shape) -> bool
 {
-    // Only a plain shape can take the new buffers over; a decal with a second texture set
-    // renders through a node holding two clones and keeps its old geometry
+    // Decals with a second texture set render through a node of clones; leave those alone
     const RE::NiPointer<RE::BSGeometry> attached = decal.effect3D;
     auto* const attachedShape = attached != nullptr ? attached->AsTriShape() : nullptr;
     if (attachedShape == nullptr || !hasNeutralTransform(shape)) {
         return false;
     }
 
-    // Between builds every build pointer is null and the dedup array empty (the attach step
-    // released them); anything else is a state this was not written for
+    // After attach every build pointer is null and the dedup array empty
     const auto* const buffers = member<void*>(decal, s_layout.firstBuffer);
     bool clean = *member<std::uint32_t>(decal, s_layout.dedupSize) == 0;
     for (std::size_t i = 0; i < K_BUILD_BUFFER_COUNT; ++i) {
@@ -212,28 +200,23 @@ auto DecalReprojection::rebuild(RE::BSTempEffectSimpleDecal& decal,
         return false;
     }
 
-    // The build appends to its counters instead of starting over
+    // The build appends to its counters
     *member<std::uint64_t>(decal, s_layout.counts) = 0;
     const auto state = decal.state;
     const bool built = s_initialize(&decal, &shape);
 
-    // The build's scratch holds 512 vertices and it simply stops at the first triangle that
-    // no longer fits, so a large decal on a fine mesh (512 units at level 3) comes out with a
-    // piece missing. The counter survives the build: ending within one triangle's worth of the
-    // cap means it may have stopped, and the old, complete geometry is the better outcome.
+    // The build stops silently at its 512-vertex cap; near the cap, keep the complete old geometry
     const auto vertices = static_cast<int>(*member<std::int16_t>(decal, s_layout.counts));
     const bool complete = vertices < K_DECAL_VERTEX_CAP - K_MAX_PIECE_VERTICES;
 
-    // Release what the build left behind exactly like the attach step after the first build
-    // does: the release skips the work arrays while the scratch-released byte is set, and a
-    // failed build can leave them allocated
+    // Release the leftover scratch like the attach step does; the work arrays are skipped while
+    // the scratch-released byte is set
     decal.unk55 = 0;
     s_releaseScratch(&decal);
     decal.unk55 = 1;
     decal.state = state;
 
-    // On success the build replaced effect3D with a fresh, unattached shape; the attached one
-    // stays the decal's geometry and only takes the fresh buffers over
+    // The build put a fresh shape in effect3D; the attached one stays and takes its buffers
     const RE::NiPointer<RE::BSGeometry> fresh = decal.effect3D;
     decal.effect3D = attached;
     auto* const freshShape = (built && fresh != nullptr && fresh != attached) ? fresh->AsTriShape() : nullptr;
@@ -252,13 +235,12 @@ auto DecalReprojection::rebuild(RE::BSTempEffectSimpleDecal& decal,
         return false;
     }
 
-    // Swap rather than copy: the fresh shape dies with the last reference above and releases
-    // the old buffers through the engine's own destructor path
+    // Swap so the fresh shape's destructor releases the old buffers
     const auto oldMesh = TerrainSubdivision::currentMesh(*attachedShape);
     TerrainSubdivision::setMesh(*attachedShape, TerrainSubdivision::currentMesh(*freshShape));
     TerrainSubdivision::setMesh(*freshShape, oldMesh);
 
-    // New model bound: refresh the world bound up the chain, as the attach step does
+    // Refresh the world bounds, as the attach step does
     RE::NiUpdateData update {};
     attachedShape->Update(update);
 

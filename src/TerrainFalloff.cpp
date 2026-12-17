@@ -30,16 +30,11 @@ using namespace SmoothTerrain;
 
 void TerrainFalloff::install()
 {
-    // The falloff piggybacks on the subdivision hook, so it is only meaningful when that hook
-    // is installed (supported runtime, iSubdivisions > 0)
     if (!Offsets::isRuntimeSupported() || ConfigLoader::getSubdivisions() <= 0) {
         return;
     }
 
-    // Every mode runs through this manager, including iSmoothedQuads = 0: subdividing during
-    // the engine's own cell loading (the old eager path) is a guaranteed load-time hitch, so
-    // "no distance limit" simply means the region covers the whole loaded grid while the
-    // builds still happen in the background
+    // Every mode, including no distance limit, builds in the background rather than during cell loads
     s_enabled = true;
     if (ConfigLoader::getSmoothedQuads() <= 0) {
         spdlog::info("No smoothing distance limit (iSmoothedQuads = 0): every loaded landscape quad renders the "
@@ -70,10 +65,7 @@ void TerrainFalloff::onDataLoaded()
         return;
     }
 
-    // The player's own cell-change broadcast is the primary trigger: it fires on every cell
-    // border crossing, including back into buffered cells, where the land reattaches without
-    // rebuilding (so no registration trigger) and reference attach/detach traffic is not
-    // guaranteed. Without it the region only moves when land happens to build somewhere.
+    // Fires on every cell crossing, including into buffered cells that reattach without rebuilding land
     auto* player = RE::PlayerCharacter::GetSingleton();
     auto* playerCellSource = player != nullptr ? player->AsBGSActorCellEventSource() : nullptr;
     if (playerCellSource != nullptr) {
@@ -84,7 +76,7 @@ void TerrainFalloff::onDataLoaded()
                      "when land builds or cell attach events arrive");
     }
 
-    // Attach/detach traffic covers grid changes that happen while the player stays put
+    // Grid changes while the player stands still
     auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
     if (holder == nullptr) {
         spdlog::warn("Script event source holder unavailable; terrain falloff runs without the cell "
@@ -94,8 +86,7 @@ void TerrainFalloff::onDataLoaded()
     holder->AddEventSink<RE::TESCellAttachDetachEvent>(&s_cellSink);
     spdlog::info("Terrain falloff cell sink registered");
 
-    // The worker doubles as the quad-crossing detector (see pollPlayerQuad), so it must be
-    // alive before the first build is ever wanted
+    // The worker also polls the player's quad, so start it now
     {
         const std::lock_guard<std::mutex> lock(s_jobMutex);
         ensureWorkerLocked();
@@ -114,8 +105,7 @@ auto TerrainFalloff::PlayerCellSink::ProcessEvent(const RE::BGSActorCellEvent* e
                                                   RE::BSTEventSource<RE::BGSActorCellEvent>* /*source*/)
     -> RE::BSEventNotifyControl
 {
-    // Only the enter side matters; the matching leave arrives in the same crossing and would
-    // just queue the same pass twice
+    // The matching leave event is part of the same crossing
     if (event != nullptr && event->flags == RE::BGSActorCellEvent::CellFlag::kEnter) {
         scheduleRecompute();
     }
@@ -125,22 +115,16 @@ auto TerrainFalloff::PlayerCellSink::ProcessEvent(const RE::BGSActorCellEvent* e
 void TerrainFalloff::registerQuad(RE::BSTriShape* shape,
                                   std::uint32_t quad)
 {
-    // A land build means a cell load is in flight; the worker holds its batch until this
-    // clock has been quiet for a beat (see workerLoop)
+    // Restarts the worker's quiet period
     s_lastLandBuild.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 
     const auto vertexDesc = TerrainSubdivision::validateQuadLayout(*shape);
     if (!vertexDesc.has_value()) {
-        // Foreign layout or no CPU vertex copy: another mod owns this quad and it stays
-        // vanilla for good
         spdlog::debug("Quad {} kept its vanilla land mesh", quad);
         return;
     }
 
-    // Reading the freshly built shape off-main is safe here: the builder has not attached it
-    // to anything yet, so no other thread can see it. Deliberately no copies (the engine
-    // calls the builder 16 times per cell attach); the snapshot is captured lazily by the
-    // region pass when a build is first wanted.
+    // Safe off-main: the builder has not attached the shape yet
     Entry entry;
     entry.shape = RE::NiPointer<RE::BSTriShape> {shape};
     entry.vertexDesc = *vertexDesc;
@@ -150,8 +134,7 @@ void TerrainFalloff::registerQuad(RE::BSTriShape* shape,
 
     {
         const std::lock_guard<std::mutex> lock(s_entryMutex);
-        // A colliding key cannot happen while we hold a reference (the allocator cannot reuse
-        // the address), but replacing defensively costs nothing
+        // Cannot collide while we hold a reference; replace defensively
         const auto found = s_entries.find(shape);
         if (found != s_entries.end()) {
             revertEntry(found->second);
@@ -160,15 +143,13 @@ void TerrainFalloff::registerQuad(RE::BSTriShape* shape,
         s_entries.emplace(shape, std::move(entry));
     }
 
-    // The quad may be born inside the smoothed square (game load, fast travel, grid shift);
-    // a region pass picks it up once the engine files the shape into the cell grid
     scheduleRecompute();
 }
 
 void TerrainFalloff::scheduleRecompute()
 {
     if (s_recomputeQueued.exchange(true, std::memory_order_acq_rel)) {
-        return; // a queued pass will already see the state this trigger is announcing
+        return;
     }
     const auto* taskInterface = SKSE::GetTaskInterface();
     if (taskInterface == nullptr) {
@@ -180,8 +161,7 @@ void TerrainFalloff::scheduleRecompute()
 
 void TerrainFalloff::recompute()
 {
-    // Cleared before the walk: triggers landing while this pass runs queue a fresh pass that
-    // will see whatever changed under us
+    // Cleared first so triggers during this pass queue another one
     s_recomputeQueued.store(false, std::memory_order_release);
 
     const std::lock_guard<std::mutex> lock(s_entryMutex);
@@ -192,8 +172,7 @@ void TerrainFalloff::recompute()
         entry.seen = false;
     }
 
-    // Region center: the exterior cell under the player. Without one (interiors, main menu)
-    // nothing is near the player and every quad reverts to vanilla below.
+    // Without an exterior cell under the player everything reverts
     const RE::EXTERIOR_DATA* center = nullptr;
     auto* player = RE::PlayerCharacter::GetSingleton();
     auto* playerCell = player != nullptr ? player->GetParentCell() : nullptr;
@@ -205,16 +184,9 @@ void TerrainFalloff::recompute()
     auto* grid = tes != nullptr ? tes->gridCells : nullptr;
 
     if (center != nullptr && grid != nullptr && grid->cells != nullptr) {
-        // The loaded grid bounds everything: a quad whose cell is not loaded has no mesh to
-        // smooth. The grid array's length is the live uGridsToLoad, whatever set it.
         const int loadedRadius = grid->length > 0 ? (static_cast<int>(grid->length) - 1) / 2 : K_DEFAULT_LOADED_RADIUS;
 
-        // The region lives in landscape-quad coordinates (a cell is 2x2 quads), centered on
-        // the quad under the player's feet, so the boundary sits at half-cell resolution and
-        // its distance from the player does not depend on where in a cell they stand. 0 means
-        // no distance limit: every quad of a loaded cell qualifies. Membership stays pure
-        // coordinate math, so both quads of any shared border line always agree on whether
-        // that line is pinned - within one cell and across cells alike.
+        // Quad coordinates (a cell is 2x2 quads) around the quad under the player
         const auto playerPosition = player->GetPosition();
         const auto playerQuadX = static_cast<int>(std::floor(playerPosition.x / TerrainSubdivision::K_QUAD_WORLD_SIZE));
         const auto playerQuadY = static_cast<int>(std::floor(playerPosition.y / TerrainSubdivision::K_QUAD_WORLD_SIZE));
@@ -227,16 +199,12 @@ void TerrainFalloff::recompute()
         const int gradientStep = ConfigLoader::getGradientStep();
         const int maxLevel = ConfigLoader::getSubdivisions();
         const auto levelAt = [&](int quadX, int quadY) -> int {
-            // A quad whose cell is outside the loaded grid has no mesh and counts as vanilla
-            // (a cell is 2x2 quads; >> 1 is floor division, defined for negatives since C++20)
+            // Outside the loaded grid: no mesh (>> 1 floors negatives too)
             const int cellDeltaX = (quadX >> 1) - center->cellX;
             const int cellDeltaY = (quadY >> 1) - center->cellY;
             if (std::max(std::abs(cellDeltaX), std::abs(cellDeltaY)) > loadedRadius) {
                 return 0;
             }
-            // Full level inside the configured square around the player's quad, then one
-            // level less every gradientStep quads of distance - or straight to vanilla when
-            // the gradient is off
             const int distance = std::max(std::abs(quadX - playerQuadX), std::abs(quadY - playerQuadY));
             if (distance <= quadRadius) {
                 return maxLevel;
@@ -249,14 +217,9 @@ void TerrainFalloff::recompute()
         };
         std::vector<std::pair<int, Job>> pendingBuilds;
 
-        // Sweep 1: resolve every rendered quad through the scene graph and record which
-        // lattice coordinates actually participate in the smoothing. Resolution goes through
-        // the scene graph, not LoadedLandData::geom: the engine's land geometry init rebuilds
-        // all four geom slots once per quadrant (16 builder calls per cell) but attaches only
-        // the generation current at each quadrant's turn - NiNode::SetAt(0, geom[quad]) on
-        // that quadrant's multibound node. geom therefore ends up holding the rendered shape
-        // for the last quadrant only; the attached child is the authority on what is visible
-        // (verified on 1.6.1170 at 0x2A8D51 and 1.7.99 at 0x2AE8A1).
+        // Sweep 1: find every rendered quad through the scene graph. LoadedLandData::geom is not
+        // reliable: geometry init rebuilds all four slots per quadrant but attaches only the one
+        // current at that quadrant's turn (verified on 1.6.1170 at 0x2A8D51, 1.7.99 at 0x2AE8A1).
         struct ResolvedQuad {
             Entry* entry;
             RE::TESObjectLAND::LoadedLandData* landData;
@@ -292,11 +255,10 @@ void TerrainFalloff::recompute()
                         if (child == nullptr) {
                             continue;
                         }
-                        // Pointer-keyed lookup: only shapes we registered can match, so the
-                        // cast is never acted on for foreign children
+                        // Only registered shapes can match, so the cast is never used on foreign children
                         const auto found = s_entries.find(static_cast<RE::BSTriShape*>(child));
                         if (found == s_entries.end()) {
-                            continue; // not ours (validation refused it: another mod's mesh)
+                            continue;
                         }
                         Entry& entry = found->second;
                         entry.seen = true;
@@ -310,18 +272,12 @@ void TerrainFalloff::recompute()
             }
         }
 
-        // A neighbor that does not participate - foreign layout another mod rebuilt, missing
-        // land, or simply not (yet) attached - renders a mesh this plugin does not control,
-        // so the shared line pins to the straight vanilla segments, the one edge every
-        // LAND-derived mesh agrees on. A neighbor that registers later upgrades the edge on
-        // the pass its registration schedules.
+        // Non-participating neighbors render meshes we do not control; their edges pin to vanilla
         const auto participatingLevelAt = [&](int quadX, int quadY) -> int {
             return participating.contains(packQuad(quadX, quadY)) ? levelAt(quadX, quadY) : 0;
         };
 
-        // Sweep 2: reconcile every resolved quad with its target level and edge levels - each
-        // border line at the minimum with the quad on the other side (the other half of this
-        // cell or a neighboring cell's quad alike)
+        // Sweep 2: each border line renders at the lower level of its two quads
         for (const auto& resolved : resolvedQuads) {
             Entry& entry = *resolved.entry;
             const int quadLevel = levelAt(resolved.quadX, resolved.quadY);
@@ -336,16 +292,14 @@ void TerrainFalloff::recompute()
                                                              .north = sharedLevel(resolved.quadX, resolved.quadY + 1)};
             }
             if (entry.wantLevel == quadLevel && (quadLevel == 0 || edgeLevels == entry.wantEdgeLevels)) {
-                continue; // already there, or already on its way there
+                continue; // already there or on its way
             }
 
             if (quadLevel > 0 && entry.snapshot == nullptr) {
-                // The capture deferred from registration, done here because the cell is
-                // loaded right now: its height tables and the engine's CPU vertex copy
-                // (alive as long as the entry is) are both at hand
+                // Deferred capture; the cell is loaded right now
                 auto* const vanillaData = entry.vanilla.rendererData;
                 if (vanillaData == nullptr || vanillaData->rawVertexData == nullptr) {
-                    continue; // validated at registration; defensive
+                    continue;
                 }
                 entry.snapshot = TerrainSubdivision::snapshotQuad(
                     *resolved.landData, vanillaData->rawVertexData, entry.quad, entry.vertexDesc);
@@ -355,7 +309,7 @@ void TerrainFalloff::recompute()
             entry.wantLevel = static_cast<std::uint8_t>(quadLevel);
             entry.wantEdgeLevels = edgeLevels;
             if (quadLevel == 0) {
-                revertEntry(entry); // instant swap; the buffers go to the worker graveyard
+                revertEntry(entry);
             } else {
                 pendingBuilds.emplace_back(
                     std::max(std::abs(resolved.quadX - playerQuadX), std::abs(resolved.quadY - playerQuadY)),
@@ -368,8 +322,7 @@ void TerrainFalloff::recompute()
             }
         }
 
-        // Nearest terrain first: after a load or a teleport the whole region builds at once,
-        // and the ground the player is actually looking at should stop being vanilla first
+        // Nearest first
         if (!pendingBuilds.empty()) {
             std::sort(pendingBuilds.begin(), pendingBuilds.end(), [](const auto& jobA, const auto& jobB) -> bool {
                 return jobA.first < jobB.first;
@@ -382,7 +335,6 @@ void TerrainFalloff::recompute()
             enqueueJobs(std::move(jobs));
         }
     } else {
-        // No exterior grid around the player: everything still smoothed goes back to vanilla
         for (auto& [key, entry] : s_entries) {
             if (entry.smoothed.has_value() || entry.wantLevel != 0) {
                 entry.generation = s_nextGeneration.fetch_add(1, std::memory_order_relaxed);
@@ -391,8 +343,7 @@ void TerrainFalloff::recompute()
         }
     }
 
-    // Everything the walk did not resolve is unverified: revert it, and prune it once nothing
-    // else references it anymore.
+    // Quads not found in the loaded grid revert, and are pruned once nothing else references them
     std::vector<RE::NiPointer<RE::BSTriShape>> retired;
     const auto now = std::chrono::steady_clock::now();
     for (auto iter = s_entries.begin(); iter != s_entries.end();) {
@@ -402,34 +353,21 @@ void TerrainFalloff::recompute()
             continue;
         }
 
-        // A smoothed mesh on a quad the loaded grid no longer accounts for is stale by
-        // definition - out-of-range and detached cells alike end up here. Reverting is free,
-        // and a quad that is merely mid-build loses nothing (it is never smoothed before its
-        // first resolved pass). This also restores the vanilla buffers ahead of the erase
-        // below, so a dying shape's destructor releases them exactly as if this plugin had
-        // never touched the quad.
+        // Also restores the vanilla buffers before the erase, so the engine releases them as usual
         if (entry.smoothed.has_value() || entry.wantLevel != 0) {
             entry.generation = s_nextGeneration.fetch_add(1, std::memory_order_relaxed);
             revertEntry(entry);
         }
 
-        // Sole ownership means the engine released its references (the cell detached); the age
-        // guard covers the window where a quad fresh out of the builder is only referenced by
-        // us and a raw pointer on the build thread's stack (see K_PRUNE_MIN_AGE)
         if (entry.shape->GetRefCount() > 1 || (now - entry.registeredAt) < K_PRUNE_MIN_AGE) {
-            // A young, still-referenced, unseen entry is likely mid-attach: the engine files
-            // the shape into the scene graph after the build hook, with no event to announce
-            // it. Have the worker fire another pass shortly (see s_retryPending) instead of
-            // leaving the quad vanilla until the next crossing.
+            // Young and referenced: probably mid-attach, which has no event, so retry soon
             if (entry.shape->GetRefCount() > 1 && (now - entry.registeredAt) < K_PRUNE_MIN_AGE) {
                 s_retryPending.store(true, std::memory_order_relaxed);
             }
             ++iter;
             continue;
         }
-        // The last reference must not drop here: one crossing retires dozens of dead builder
-        // generations, and each destruction releases GPU buffers through the engine - a
-        // main-thread burst VR frames cannot absorb. The worker drops them instead.
+        // Destroyed on the worker: each destruction releases GPU buffers
         retired.push_back(std::move(entry.shape));
         iter = s_entries.erase(iter);
     }
@@ -442,7 +380,7 @@ void TerrainFalloff::revertEntry(Entry& entry)
 {
     if (entry.smoothed.has_value()) {
         TerrainSubdivision::setMesh(*entry.shape, entry.vanilla);
-        buryMesh(*entry.smoothed); // released on the worker; a pass can revert dozens at once
+        buryMesh(*entry.smoothed);
         entry.smoothed.reset();
         DecalReprojection::onMeshSwapped(entry.shape.get());
     }
@@ -458,7 +396,6 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
     const std::lock_guard<std::mutex> lock(s_entryMutex);
     const auto found = s_entries.find(job.key);
     if (found == s_entries.end() || found->second.generation != job.generation) {
-        // The world moved on while this mesh was building
         if (mesh.has_value()) {
             buryMesh(*mesh);
         }
@@ -467,10 +404,7 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
 
     Entry& entry = found->second;
     if (!mesh.has_value()) {
-        // The renderer refused the buffers (likely GPU memory); reset the target to the
-        // current state and let the worker's next wakeup schedule a retry pass - waiting for
-        // the next region change instead could leave a mismatched edge in place indefinitely
-        // while the player stands still. The poll cadence is the retry backoff.
+        // Likely out of GPU memory; reset the target and let a retry pass rebuild it
         spdlog::warn("Smoothed land mesh build failed; quad {} keeps its current mesh for now", entry.quad);
         entry.wantLevel = entry.appliedLevel;
         entry.wantEdgeLevels = entry.appliedEdgeLevels;
@@ -487,11 +421,9 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
             = TerrainSubdivision::unchangedArea(entry.quad, job.level, entry.appliedEdgeLevels, job.edgeLevels)};
     }
 
-    // The swap itself: a few field writes on the main thread, no allocation, no upload, no
-    // release (the replaced set goes to the worker)
     TerrainSubdivision::setMesh(*entry.shape, *mesh);
     if (entry.smoothed.has_value()) {
-        buryMesh(*entry.smoothed); // an older variant or level
+        buryMesh(*entry.smoothed);
     }
     entry.smoothed = *mesh;
     entry.appliedLevel = static_cast<std::uint8_t>(job.level);
@@ -502,8 +434,7 @@ void TerrainFalloff::applyBuiltMesh(const Job& job,
 void TerrainFalloff::ensureWorkerLocked()
 {
     if (!s_workerStarted) {
-        // Detached on purpose: joining at process exit would deadlock under the loader lock,
-        // and the worker owns nothing that outlives the process
+        // Detached: joining at exit would deadlock under the loader lock
         std::thread(&TerrainFalloff::workerLoop).detach();
         s_workerStarted = true;
     }
@@ -554,8 +485,6 @@ void TerrainFalloff::pollPlayerQuad()
 
 void TerrainFalloff::workerLoop()
 {
-    // Never latency-critical: the smoothing boundary sits at least a quad away, while the
-    // game's own threads fight for every core during cell loads - especially in VR
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
     for (;;) {
@@ -565,7 +494,7 @@ void TerrainFalloff::workerLoop()
         std::vector<TerrainSubdivision::MeshBuffers> retiredMeshes;
         {
             std::unique_lock<std::mutex> lock(s_jobMutex);
-            // Timed wait: the wakeups double as the player-position poll below
+            // Timed so the wakeups double as the player quad poll
             s_jobSignal.wait_for(lock, K_PLAYER_POLL_INTERVAL, []() -> bool {
                 return !s_jobs.empty() || !s_graveyard.empty() || !s_meshGraveyard.empty();
             });
@@ -578,20 +507,14 @@ void TerrainFalloff::workerLoop()
             }
         }
 
-        // Releasing here is the point: each shape destruction and each retired buffer set
-        // goes through the engine's buffer manager, off the main thread (the engine destroys
-        // shapes on its own loader threads the same way)
+        // Released here, off the main thread
         retired.clear();
         for (const auto& mesh : retiredMeshes) {
             TerrainSubdivision::releaseMesh(mesh);
         }
 
-        // Quad crossings inside a cell have no engine event; this poll is what moves the
-        // region between cell borders
         pollPlayerQuad();
 
-        // A pass that could not settle everything (a quad mid-attach with no event coming, a
-        // build the renderer refused) leaves a note; fire the follow-up pass at poll cadence
         if (s_retryPending.exchange(false, std::memory_order_relaxed)) {
             scheduleRecompute();
         }
@@ -600,9 +523,7 @@ void TerrainFalloff::workerLoop()
             continue;
         }
 
-        // Hold the batch until the engine has not built land for a beat: a fresh registration
-        // means a cell load is in flight and every core is spoken for. Reverts are not gated
-        // by this - they are instant main-thread field writes.
+        // Wait until land builds (a cell load) have been quiet for a beat; reverts are not gated
         for (;;) {
             const auto lastBuild = std::chrono::steady_clock::duration(s_lastLandBuild.load(std::memory_order_relaxed));
             const auto sinceLastBuild = std::chrono::steady_clock::now().time_since_epoch() - lastBuild;
@@ -612,7 +533,7 @@ void TerrainFalloff::workerLoop()
             std::this_thread::sleep_for(K_BUILD_QUIET_PERIOD - sinceLastBuild);
         }
 
-        // Skip builds the player already outran; cheaper than building and discarding
+        // Skip builds that already went stale
         {
             const std::lock_guard<std::mutex> lock(s_entryMutex);
             const auto found = s_entries.find(job.key);
@@ -623,8 +544,6 @@ void TerrainFalloff::workerLoop()
 
         const auto mesh = TerrainSubdivision::buildSmoothedMesh(*job.snapshot, job.level, job.edgeLevels);
 
-        // Trickle, not burst: the batch spreads over a few hundred milliseconds instead of
-        // slamming the driver with back-to-back uploads
         std::this_thread::sleep_for(K_BUILD_SPACING);
 
         const auto* taskInterface = SKSE::GetTaskInterface();
@@ -632,8 +551,7 @@ void TerrainFalloff::workerLoop()
             if (mesh.has_value()) {
                 TerrainSubdivision::releaseMesh(*mesh);
             }
-            // Reset the target like applyBuiltMesh's failure path would have, so a later
-            // pass retries instead of believing this level is on its way
+            // Same reset as applyBuiltMesh's failure path
             const std::lock_guard<std::mutex> lock(s_entryMutex);
             const auto found = s_entries.find(job.key);
             if (found != s_entries.end() && found->second.generation == job.generation) {
